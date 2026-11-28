@@ -59,6 +59,15 @@ where nobody is looking. An aside, a parenthesis, a "while I was at it", a name
 mentioned only to explain something else — those are where this kind of thing slips
 through, not in the places anyone is guarding.
 
+### Fixtures, examples and screenshots are invented
+
+**Test fixtures, examples and screenshots use invented names and values, never a real
+account, settings file, log or capture.** That covers player and login names, zone and
+server names, hosts and addresses, identities, keys and passwords. A value copied from
+the machine you are working on, or from a real session, is a real person's, however
+much it looks like ordinary test data — and a "realistic" example is exactly where one
+gets copied in. Make one up.
+
 ### When you find something the guard missed
 
 **Report it to the lead, and add it to the guard, in the same change.** Do not handle it

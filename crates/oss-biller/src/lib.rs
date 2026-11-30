@@ -64,11 +64,29 @@ pub const ZONE_PASSWORD_MAX: usize = 31;
 /// written in UTF-8 therefore matches a `global.conf` written in UTF-8, and
 /// its length is counted in bytes: `é` is two.
 ///
-/// Refused: more than [`ZONE_PASSWORD_MAX`] bytes, or a NUL. The message
-/// never contains the password.
+/// Refused, because no zone could send it: more than [`ZONE_PASSWORD_MAX`]
+/// bytes; a NUL; a line break anywhere; or whitespace (space, tab, CR, LF,
+/// VT, FF) at either end, which the zone's `global.conf` reader trims from a
+/// value. The message never contains the password.
 pub fn zone_password(bytes: &[u8]) -> Result<String, String> {
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
     if bytes.contains(&0) {
         return Err("the zone password contains a NUL byte".into());
+    }
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return Err(
+            "the zone password contains a line break, which a zone's global.conf \
+             cannot hold (a password file may end in one newline, no more)"
+                .into(),
+        );
+    }
+    if bytes.first().is_some_and(is_space) || bytes.last().is_some_and(is_space) {
+        return Err(
+            "the zone password starts or ends with whitespace (a space, a tab or \
+             similar), which a zone trims from its Billing:Password, so the two \
+             would never match"
+                .into(),
+        );
     }
     let len = bytes.len();
     if len > ZONE_PASSWORD_MAX {
@@ -1079,6 +1097,20 @@ mod tests {
             "the message must not echo the password"
         );
         assert!(zone_password(b"nul\0").is_err());
+        // What a zone's global.conf can't hold: a line break anywhere, or
+        // whitespace at either end (trimmed from a value). Inside is fine.
+        for bad in [
+            &b"pw\n"[..],
+            b"pw\r",
+            b"p\nw",
+            b" pw",
+            b"pw ",
+            b"\tpw",
+            b"pw\x0c",
+        ] {
+            assert!(zone_password(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(zone_password(b"p w"), Ok("p w".into()));
         // Counted in bytes as written: UTF-8 `é` is two, so 15 fit and 16
         // don't, and each byte becomes one character, as the zone reads its
         // global.conf and as the bytes arrive.

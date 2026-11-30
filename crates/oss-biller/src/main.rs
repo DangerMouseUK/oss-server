@@ -252,12 +252,16 @@ mod tests {
             password_from(Some(&f.0), None, None),
             Ok(Some(("caf\u{c3}\u{a9}".into(), Source::File)))
         );
-        // Only one: a password may itself end in whitespace.
-        let f = TempFile::with("two", b"zone-secret \n\n");
-        assert_eq!(
-            password_from(Some(&f.0), None, None),
-            Ok(Some(("zone-secret \n".into(), Source::File)))
-        );
+        // Only one newline is ignored. What is left must be something a
+        // zone's global.conf can hold, so a second newline, or a space
+        // before the newline, is refused rather than kept.
+        for (tag, contents) in [
+            ("two", &b"zone-secret\n\n"[..]),
+            ("space", b"zone-secret \n"),
+        ] {
+            let f = TempFile::with(tag, contents);
+            assert!(password_from(Some(&f.0), None, None).is_err(), "{tag}");
+        }
     }
 
     #[test]

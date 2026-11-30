@@ -341,7 +341,11 @@ Rules for both:
   to start with a longer one and say why. (Before, the zone cut it to 31
   silently, the biller compared it whole, and every login failed.)
 - One trailing newline in the file is ignored; anything else is part of the
-  password, so the same bytes go in `global.conf`.
+  password, so the same bytes go in `global.conf`. Because `global.conf` trims
+  whitespace from both ends of a value and cannot hold a line break, the
+  biller refuses a password that starts or ends with whitespace or contains a
+  line break. In `global.conf` a backslash escapes the next character, so a
+  password containing `\` is written there with `\\`.
 - Use one way only. Giving more than one, or an empty file or variable, is an
   error rather than a guess.
 - `--password` still works and logs a warning. It will go in a later version.

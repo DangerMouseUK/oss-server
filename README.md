@@ -129,11 +129,17 @@ zones: accounts, play time, banners, scores, `?chat` channels, squads and messag
 zones.
 
 ```sh
-cargo run --release -p oss-biller -- --bind 127.0.0.1:1850 --db biller.db --password <pw>
+cargo run --release -p oss-biller -- --bind 127.0.0.1:1850 --db biller.db --password-file biller.pw
 ```
 
-Point the zone at it in `conf/global.conf` (`[Billing] IP`, `Port`, `Password`, `ServerID`,
-`ServerName`) and load `billing_ssc` in `conf/modules.conf`.
+`biller.pw` holds the password zones must send, at most 31 bytes; the `OSS_BILLER_PASSWORD`
+environment variable works instead. The older `--password` still works but warns, because a
+command line is visible to every user on the machine. Point the zone at it in
+`conf/global.conf` (`[Billing] IP`, `Port`, `Password`, `ServerID`, `ServerName`) and load
+`billing_ssc` in `conf/modules.conf`; both sides refuse to start with a password over 31 bytes.
+Account and squad passwords are stored as Argon2id hashes; a database from an older build is
+upgraded in place, each account at its next login. [docs/deployment.md](docs/deployment.md#the-user-database-server-oss-biller)
+has the detail.
 
 ## Why you would trust it
 

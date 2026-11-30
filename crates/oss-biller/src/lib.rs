@@ -46,10 +46,49 @@ pub enum Registration {
     Closed,
 }
 
+/// The longest zone password a zone can send, in bytes.
+///
+/// The connect packet's password field is 32 bytes and the zone copies its
+/// `Billing:Password` into it NUL-terminated (ASSS `astrncpy`), so 31 bytes
+/// arrive at most. A longer password is cut by the zone and would never match
+/// the whole one here.
+pub const ZONE_PASSWORD_MAX: usize = 31;
+
+/// The zone password as [`BillerConfig::password`] holds it, from its bytes
+/// as written (in a file, the environment or on the command line), or why a
+/// zone could not send it whole.
+///
+/// A zone reads its `Billing:Password` from `global.conf` byte for byte and
+/// sends those bytes, so the password here is taken as bytes too, and each
+/// byte stands for one character, as the protocol's Latin-1 does. A password
+/// written in UTF-8 therefore matches a `global.conf` written in UTF-8, and
+/// its length is counted in bytes: `é` is two.
+///
+/// Refused: more than [`ZONE_PASSWORD_MAX`] bytes, or a NUL. The message
+/// never contains the password.
+pub fn zone_password(bytes: &[u8]) -> Result<String, String> {
+    if bytes.contains(&0) {
+        return Err("the zone password contains a NUL byte".into());
+    }
+    let len = bytes.len();
+    if len > ZONE_PASSWORD_MAX {
+        return Err(format!(
+            "the zone password is {len} bytes, but a zone can send at most \
+             {ZONE_PASSWORD_MAX} (the protocol's field is 32 bytes including its \
+             terminator); a zone would send only the first {ZONE_PASSWORD_MAX} and \
+             every login would fail. Use a password of {ZONE_PASSWORD_MAX} bytes \
+             or fewer, and the same one in the zone's Billing:Password"
+        ));
+    }
+    Ok(latin1(bytes))
+}
+
 /// Biller settings.
 #[derive(Debug, Clone)]
 pub struct BillerConfig {
-    /// Password zones must send in their connect packet (`Billing:Password`).
+    /// Password zones must send in their connect packet (`Billing:Password`),
+    /// compared with the bytes received read one character a byte. Build it
+    /// with [`zone_password`] from the bytes as written.
     pub password: Option<String>,
     /// New-account policy.
     pub registration: Registration,
@@ -1022,5 +1061,33 @@ mod tests {
         assert_eq!(channel_display("plain"), "plain");
         assert_eq!(split_command("chat=a,b"), ("chat".into(), "a,b"));
         assert_eq!(split_command("SQUADLIST"), ("squadlist".into(), ""));
+    }
+
+    #[test]
+    fn zone_passwords_a_zone_can_send_whole() {
+        let at_limit = "p".repeat(ZONE_PASSWORD_MAX);
+        assert_eq!(zone_password(at_limit.as_bytes()), Ok(at_limit.clone()));
+        assert_eq!(zone_password(b"short"), Ok("short".into()));
+        let over = "p".repeat(ZONE_PASSWORD_MAX + 1);
+        let msg = zone_password(over.as_bytes()).expect_err("refused");
+        assert!(
+            msg.contains("32 bytes") && msg.contains("at most 31"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains(&over),
+            "the message must not echo the password"
+        );
+        assert!(zone_password(b"nul\0").is_err());
+        // Counted in bytes as written: UTF-8 `é` is two, so 15 fit and 16
+        // don't, and each byte becomes one character, as the zone reads its
+        // global.conf and as the bytes arrive.
+        let fifteen = "\u{e9}".repeat(15);
+        assert_eq!(
+            zone_password(fifteen.as_bytes()),
+            Ok("\u{c3}\u{a9}".repeat(15))
+        );
+        assert!(zone_password("\u{e9}".repeat(16).as_bytes()).is_err());
+        assert_eq!(zone_password(&[0xe9; 31]), Ok("\u{e9}".repeat(31)));
     }
 }

@@ -306,6 +306,75 @@ gh attestation verify oci://ghcr.io/dangermouseuk/oss-server:1.2.3 \
     --owner DangerMouseUK
 ```
 
+## The user database server (`oss-biller`)
+
+`oss-biller` keeps accounts, play time, squads and scores in one SQLite file
+and answers zones over the SSC billing protocol. `install.sh` and the image
+cover the zone only, so the biller is run by hand or under a unit of your own.
+Bind it to `127.0.0.1` (the default) when the zone is on the same machine:
+nothing else needs to reach it.
+
+### The zone password
+
+Zones log in to the biller with a shared password: the zone's
+`Billing:Password` in `conf/global.conf`, and the biller's own copy. **Give the
+biller its copy in a file or in the environment, never on the command line.**
+A command line is visible to every user on the machine in the process list.
+
+```bash
+# readable by root and by the group the biller runs in (oss-biller here), nobody else
+sudo install -d -m 0750 -o root -g oss-biller /etc/oss-biller
+sudo install -m 0640 -o root -g oss-biller /dev/null /etc/oss-biller/password
+sudoedit /etc/oss-biller/password
+oss-biller --db /var/lib/oss-biller/biller.db --password-file /etc/oss-biller/password
+```
+
+or, under systemd, an `EnvironmentFile=` holding `OSS_BILLER_PASSWORD=...`,
+protected the same way. A process's environment can be read by its own user
+and root, not by everyone.
+
+Rules for both:
+
+- **At most 31 bytes.** The protocol's field is 32 bytes, and the zone sends
+  the password NUL-terminated, as ASSS does. The length is counted in bytes as
+  written: an `é` written in UTF-8 is two. Both the zone and the biller refuse
+  to start with a longer one and say why. (Before, the zone cut it to 31
+  silently, the biller compared it whole, and every login failed.)
+- One trailing newline in the file is ignored; anything else is part of the
+  password, so the same bytes go in `global.conf`.
+- Use one way only. Giving more than one, or an empty file or variable, is an
+  error rather than a guess.
+- `--password` still works and logs a warning. It will go in a later version.
+- With no password at all the biller accepts any zone that can reach it, and
+  says so in its log at start-up.
+
+### Account passwords
+
+Players' passwords and squad passwords are stored as **Argon2id** hashes in
+PHC string format, with OWASP's recommended parameters (19 MiB of memory, 2
+passes, 1 lane). Each hash carries its own parameters, so they can be raised
+in a later version without a migration: a hash made with older ones still
+verifies and is replaced at its next successful login. A hash took about
+25 ms of one core where it was measured, once per login.
+
+A database written by an earlier build, which used iterated salted SHA-256,
+is **upgraded in place the first time it is opened**: a `pw_format` column
+marks every existing password as the old kind, in one transaction. Nobody
+has to reset anything. Each account moves to Argon2id at its next successful
+login, and each squad at the next successful `?squadjoin`; a wrong password
+changes nothing. To see how many are still on the old kind:
+
+```bash
+sqlite3 /var/lib/oss-biller/biller.db \
+  "SELECT 'users', COUNT(*) FROM users WHERE pw_format = 0
+   UNION ALL SELECT 'squads', COUNT(*) FROM squads WHERE pw_format = 0;"
+```
+
+**Back the file up before upgrading.** The change is one-way: an older
+biller opens an upgraded database but cannot verify a password that has
+moved to Argon2id, so going back means restoring the copy. An account that
+never logs in again keeps its old hash.
+
 ## Upgrading
 
 Container: rebuild or pull the image and recreate the container. The zone

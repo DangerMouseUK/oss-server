@@ -34,3 +34,13 @@ codegen-units = 1
 # file and line, and log lines are as before. A backtrace (RUST_BACKTRACE=1)
 # shows addresses instead of function names.
 strip = "symbols"
+
+# The biller's password hash (Argon2id, 19 MiB, two passes) takes about half a
+# second per hash unoptimised, against about 25 ms optimised, and the tests log
+# in through a real biller many times. Optimising just the hashing crates keeps
+# debug builds and tests quick without lowering the parameters under test.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

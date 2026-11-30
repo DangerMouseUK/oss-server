@@ -94,30 +94,34 @@ struct H {
     t: u64,
 }
 
+/// Builds a zone with `billing_ssc` from `global`.
+fn try_zone(global: &str) -> Result<Zone, oss_server::runtime::ServerError> {
+    let src = MemSource::new([
+        ("conf/global.conf", global.to_owned()),
+        (
+            "conf/groupdef.conf",
+            "[default]\ncmd_go = 1\ncmd_usage = 1\ncmd_userid = 1\ncmd_userdbadm = 1\ncmd_find = 1\n"
+                .to_owned(),
+        ),
+        (
+            "arenas/(default)/arena.conf",
+            "[Modules]\nAttachModules = \n".to_owned(),
+        ),
+    ]);
+    let mut modules: Vec<String> = oss_server::modules::DEFAULT_MODULES
+        .iter()
+        .filter(|s| **s != "auth_file")
+        .map(|s| (*s).to_owned())
+        .collect();
+    modules.push("billing_ssc".into());
+    ServerBuilder::with_source(src)
+        .modules(modules)
+        .build_zone()
+}
+
 impl H {
     fn new(global: &str) -> Self {
-        let src = MemSource::new([
-            ("conf/global.conf", global.to_owned()),
-            (
-                "conf/groupdef.conf",
-                "[default]\ncmd_go = 1\ncmd_usage = 1\ncmd_userid = 1\ncmd_userdbadm = 1\ncmd_find = 1\n"
-                    .to_owned(),
-            ),
-            (
-                "arenas/(default)/arena.conf",
-                "[Modules]\nAttachModules = \n".to_owned(),
-            ),
-        ]);
-        let mut modules: Vec<String> = oss_server::modules::DEFAULT_MODULES
-            .iter()
-            .filter(|s| **s != "auth_file")
-            .map(|s| (*s).to_owned())
-            .collect();
-        modules.push("billing_ssc".into());
-        let zone = ServerBuilder::with_source(src)
-            .modules(modules)
-            .build_zone()
-            .expect("zone");
+        let zone = try_zone(global).expect("zone");
         Self {
             zone,
             lo: Loopback::default(),
@@ -1094,5 +1098,78 @@ fn connection_id_of_logoff(h: &mut H, s: &Arc<Mutex<Script>>, p: PlayerId) -> u3
     match logoff_of(h, s, p) {
         ServerToBiller::UserLogoff { connection_id, .. } => connection_id,
         other => panic!("not a logoff: {other:?}"),
+    }
+}
+
+/// A `Billing:Password` the connect packet can't carry whole stops the zone
+/// at start-up, saying why, rather than being cut and failing every login.
+/// The field is 32 bytes, NUL-terminated, so 31 is the most that fits.
+#[test]
+fn a_billing_password_the_zone_cannot_send_whole_stops_it_at_start_up() {
+    let global = |pw: &str| {
+        format!(
+            "[Billing]\nIP = 127.0.0.1\nPort = 1850\nServerID = 1\nServerName = z\n\
+             Password = {pw}\n"
+        )
+    };
+    let limit = oss_server::modules::billing_ssc::PASSWORD_MAX;
+    assert_eq!(limit, 31);
+    assert!(try_zone(&global(&"p".repeat(limit))).is_ok());
+    // Counted in bytes as written: UTF-8 `é` is two, so 15 fit and 16 don't.
+    assert!(try_zone(&global(&"\u{e9}".repeat(15))).is_ok());
+    for (what, pw) in [
+        ("32 bytes", "p".repeat(limit + 1)),
+        ("32 bytes of UTF-8", "\u{e9}".repeat(16)),
+    ] {
+        let err = match try_zone(&global(&pw)) {
+            Ok(_) => panic!("{what}: the zone started"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Billing:Password"), "{what}: {err}");
+        assert!(
+            !err.contains(&pw),
+            "{what}: the message echoes the password"
+        );
+    }
+    let err = try_zone(&global(&"p".repeat(48)))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        err.contains("48 bytes") && err.contains("at most 31"),
+        "{err}"
+    );
+}
+
+/// The longest password both sides accept is one they agree on: a zone with
+/// a 31-byte `Billing:Password` logs in to `oss-biller` given the same 31,
+/// and a password that is not ASCII is counted and compared the same way by
+/// both.
+#[test]
+fn a_31_byte_billing_password_logs_in_to_oss_biller() {
+    use oss_biller::{Biller, BillerConfig, BillerHandle, Store, ZONE_PASSWORD_MAX, zone_password};
+    assert_eq!(
+        ZONE_PASSWORD_MAX,
+        oss_server::modules::billing_ssc::PASSWORD_MAX
+    );
+    // Both given the same text, as an operator writes it in global.conf and
+    // in the biller's password file: 31 ASCII bytes, and 30 bytes of UTF-8.
+    for pw in ["k".repeat(31), "\u{e9}".repeat(15)] {
+        let biller = BillerHandle::spawn(
+            ([127, 0, 0, 1], 0).into(),
+            Biller::new(
+                Store::in_memory().expect("db"),
+                BillerConfig {
+                    password: Some(zone_password(pw.as_bytes()).expect("fits")),
+                    ..BillerConfig::default()
+                },
+            ),
+        )
+        .expect("biller");
+        let mut z = e2e_zone_pw(biller.addr(), 1, &pw);
+        wait(&mut [&mut z], |hs| {
+            oss_server::modules::billing_ssc::link_state(&hs[0].zone) == LinkState::LoggedIn
+        });
+        biller.stop();
     }
 }

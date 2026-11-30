@@ -2,14 +2,23 @@
 //!
 //! Point a zone at it with `Billing:IP`/`Billing:Port` in `global.conf` and
 //! load `billing_ssc`. Meant for private and test zones.
+//!
+//! The password zones must send is read from a file (`--password-file`) or
+//! from the environment (`OSS_BILLER_PASSWORD`). `--password` still works but
+//! warns: anything on a command line can be read by every user on the machine
+//! from the process list.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, ValueEnum};
-use oss_biller::{Biller, BillerConfig, Registration, Store};
+use oss_biller::{Biller, BillerConfig, Registration, Store, zone_password};
+
+/// The environment variable the zone password can be given in.
+const PASSWORD_ENV: &str = "OSS_BILLER_PASSWORD";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Reg {
@@ -33,8 +42,15 @@ struct Args {
     /// SQLite database file.
     #[arg(long, default_value = "biller.db")]
     db: PathBuf,
-    /// Password zones must send (their Billing:Password).
-    #[arg(long)]
+    /// File holding the password zones must send (their Billing:Password),
+    /// at most 31 bytes. One trailing newline is ignored. The password can
+    /// instead be given in the OSS_BILLER_PASSWORD environment variable.
+    #[arg(long, value_name = "FILE")]
+    password_file: Option<PathBuf>,
+    /// The zone password on the command line. Deprecated: every user on the
+    /// machine can read it from the process list. Use --password-file or
+    /// OSS_BILLER_PASSWORD.
+    #[arg(long, value_name = "PASSWORD")]
     password: Option<String>,
     /// What to do with names that have no account.
     #[arg(long, value_enum, default_value = "ask")]
@@ -45,6 +61,57 @@ struct Args {
     /// Lift a ban and exit.
     #[arg(long, value_name = "NAME")]
     unban: Option<String>,
+}
+
+/// Where the zone password came from.
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    File,
+    Env,
+    CommandLine,
+}
+
+/// Picks the zone password from the three places it can be given. At most one
+/// may be used. `Ok(None)` means none was given, and any zone may log in.
+/// The password is taken as the bytes written, as a zone takes its
+/// `Billing:Password` from `global.conf`. Errors never contain the password.
+fn password_from(
+    file: Option<&Path>,
+    env: Option<OsString>,
+    arg: Option<String>,
+) -> Result<Option<(String, Source)>, String> {
+    let given = [file.is_some(), env.is_some(), arg.is_some()];
+    if given.iter().filter(|g| **g).count() > 1 {
+        return Err(format!(
+            "give the zone password one way only: --password-file, {PASSWORD_ENV} \
+             or --password"
+        ));
+    }
+    let (bytes, source) = if let Some(path) = file {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("can't read the password file {}: {e}", path.display()))?;
+        let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        if bytes.is_empty() {
+            return Err(format!("the password file {} is empty", path.display()));
+        }
+        (bytes.to_vec(), Source::File)
+    } else if let Some(value) = env {
+        let value = value
+            .into_string()
+            .map_err(|_| format!("{PASSWORD_ENV} is not valid Unicode"))?;
+        if value.is_empty() {
+            return Err(format!(
+                "{PASSWORD_ENV} is set but empty; unset it to run without a zone password"
+            ));
+        }
+        (value.into_bytes(), Source::Env)
+    } else if let Some(value) = arg {
+        (value.into_bytes(), Source::CommandLine)
+    } else {
+        return Ok(None);
+    };
+    zone_password(&bytes).map(|p| Some((p, source)))
 }
 
 fn main() -> std::process::ExitCode {
@@ -80,8 +147,32 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    let password = match password_from(
+        args.password_file.as_deref(),
+        std::env::var_os(PASSWORD_ENV),
+        args.password,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match &password {
+        Some((_, Source::CommandLine)) => tracing::warn!(
+            target: "biller",
+            "--password is visible to every user on this machine in the process list; \
+             use --password-file or {PASSWORD_ENV} instead"
+        ),
+        Some(_) => {}
+        None => tracing::warn!(
+            target: "biller",
+            "no zone password set: any zone that can reach {} may log in",
+            args.bind
+        ),
+    }
     let cfg = BillerConfig {
-        password: args.password,
+        password: password.map(|(p, _)| p),
         registration: match args.registration {
             Reg::Ask => Registration::Ask,
             Reg::Auto => Registration::Auto,
@@ -104,5 +195,108 @@ fn main() -> std::process::ExitCode {
             eprintln!("{e}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file in the temporary directory, removed when dropped.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn with(tag: &str, contents: &[u8]) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "oss-biller-pw-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::write(&path, contents).expect("write");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn none_given_means_no_password() {
+        assert_eq!(password_from(None, None, None), Ok(None));
+    }
+
+    #[test]
+    fn from_a_file_with_one_trailing_newline_ignored() {
+        for (tag, contents) in [
+            ("bare", &b"zone-secret"[..]),
+            ("lf", b"zone-secret\n"),
+            ("crlf", b"zone-secret\r\n"),
+        ] {
+            let f = TempFile::with(tag, contents);
+            assert_eq!(
+                password_from(Some(&f.0), None, None),
+                Ok(Some(("zone-secret".into(), Source::File))),
+                "{tag}"
+            );
+        }
+        // Taken as the bytes written, one character a byte, as a zone reads
+        // its global.conf: a UTF-8 `é` is two.
+        let f = TempFile::with("utf8", "caf\u{e9}\n".as_bytes());
+        assert_eq!(
+            password_from(Some(&f.0), None, None),
+            Ok(Some(("caf\u{c3}\u{a9}".into(), Source::File)))
+        );
+        // Only one: a password may itself end in whitespace.
+        let f = TempFile::with("two", b"zone-secret \n\n");
+        assert_eq!(
+            password_from(Some(&f.0), None, None),
+            Ok(Some(("zone-secret \n".into(), Source::File)))
+        );
+    }
+
+    #[test]
+    fn from_the_environment_and_the_command_line() {
+        assert_eq!(
+            password_from(None, Some("env-secret".into()), None),
+            Ok(Some(("env-secret".into(), Source::Env)))
+        );
+        assert_eq!(
+            password_from(None, None, Some("arg-secret".into())),
+            Ok(Some(("arg-secret".into(), Source::CommandLine)))
+        );
+    }
+
+    #[test]
+    fn refused_without_echoing_the_password() {
+        let f = TempFile::with("both", b"file-secret");
+        let both = password_from(Some(&f.0), Some("env-secret".into()), None);
+        assert!(both.is_err());
+        assert!(password_from(None, Some("e".into()), Some("a".into())).is_err());
+
+        let empty = TempFile::with("empty", b"\n");
+        assert!(password_from(Some(&empty.0), None, None).is_err());
+        assert!(password_from(None, Some(OsString::new()), None).is_err());
+        let missing = std::env::temp_dir().join("oss-biller-pw-no-such-file");
+        assert!(password_from(Some(&missing), None, None).is_err());
+
+        let long = "L".repeat(32);
+        let long_file = TempFile::with("long", format!("{long}\n").as_bytes());
+        for result in [
+            password_from(Some(&long_file.0), None, None),
+            password_from(None, Some(long.clone().into()), None),
+            password_from(None, None, Some(long.clone())),
+        ] {
+            let e = result.expect_err("32 bytes is refused");
+            assert!(e.contains("at most 31"), "{e}");
+            assert!(!e.contains(&long), "{e}");
+        }
+        let ok = "L".repeat(31);
+        assert!(password_from(None, Some(ok.into()), None).is_ok());
     }
 }

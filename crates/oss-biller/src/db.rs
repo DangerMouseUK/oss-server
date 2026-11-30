@@ -1,7 +1,23 @@
 //! SQLite storage: accounts, scores and squads.
+//!
+//! # Passwords
+//!
+//! Account and squad passwords are stored as Argon2id hashes in PHC string
+//! format (`$argon2id$v=19$m=…,t=…,p=…$salt$hash`), so each hash carries the
+//! parameters it was made with and they can be raised later without another
+//! migration: a hash made with older parameters still verifies, and is
+//! replaced with one made with the current ones at the next successful login
+//! or squad join.
+//!
+//! Databases written before that change hold salted SHA-256 iterated 4096
+//! times. Those rows are marked by the `pw_format` column (added on open, see
+//! [`Store::open`]) and keep working: the old verifier is kept for them, and
+//! the first time one verifies its password is re-hashed with Argon2id and
+//! stored. A wrong password changes nothing.
 
 use std::path::Path;
 
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -59,14 +75,43 @@ pub struct Store {
     entropy: oss_net::opensec::Entropy,
 }
 
-const ROUNDS: usize = 4096;
+/// The schema version this build writes (`PRAGMA user_version`).
+///
+/// - 0: the original tables, every password in the legacy format.
+/// - 1: `users.pw_format` and `squads.pw_format` added.
+const SCHEMA_VERSION: i64 = 1;
 
-fn hash(salt: &[u8], password: &str) -> Vec<u8> {
+/// `pw_format` 0: `hash` is SHA-256 over `salt‖password`, then over
+/// `digest‖salt` for 4095 more rounds (32 raw bytes). Verified, never written.
+const FORMAT_LEGACY: i64 = 0;
+/// `pw_format` 1: `hash` is an Argon2id PHC string; `salt` is empty, because
+/// the salt is inside the string.
+const FORMAT_ARGON2ID: i64 = 1;
+
+// Argon2id parameters for new hashes: OWASP's Password Storage Cheat Sheet
+// (read 2026-11-30) recommends Argon2id with "a minimum configuration of
+// 19 MiB of memory, an iteration count of 2, and 1 degree of parallelism";
+// this is that configuration. Each stored hash records its own parameters, so
+// raising these only changes new hashes, and older ones are re-hashed with
+// the new values at their next successful check.
+/// Argon2id memory cost in KiB (19 MiB).
+const ARGON2_M_KIB: u32 = 19 * 1024;
+/// Argon2id iterations.
+const ARGON2_T: u32 = 2;
+/// Argon2id lanes.
+const ARGON2_P: u32 = 1;
+
+/// Rounds of the legacy format.
+const LEGACY_ROUNDS: usize = 4096;
+
+/// The legacy password hash, kept only to verify rows written before
+/// Argon2id. New hashes never use it.
+fn legacy_hash(salt: &[u8], password: &str) -> Vec<u8> {
     let mut h = Sha256::new();
     h.update(salt);
     h.update(password.as_bytes());
     let mut d = h.finalize();
-    for _ in 1..ROUNDS {
+    for _ in 1..LEGACY_ROUNDS {
         let mut h = Sha256::new();
         h.update(d);
         h.update(salt);
@@ -75,8 +120,112 @@ fn hash(salt: &[u8], password: &str) -> Vec<u8> {
     d.to_vec()
 }
 
+/// Compares in constant time (for the legacy format; Argon2id hashes are
+/// compared in constant time by the `password-hash` crate).
 fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn hash_error(e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+}
+
+/// The Argon2id hasher with the current parameters.
+fn argon2() -> Result<Argon2<'static>> {
+    let params = Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, None).map_err(hash_error)?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+/// True if `h` was made with the current algorithm, version and parameters.
+fn is_current(h: &PasswordHash) -> bool {
+    h.algorithm.as_str() == argon2::ARGON2ID_IDENT.as_str()
+        && h.version == Some(Version::V0x13.into())
+        && Params::try_from(h).is_ok_and(|p| {
+            p.m_cost() == ARGON2_M_KIB && p.t_cost() == ARGON2_T && p.p_cost() == ARGON2_P
+        })
+}
+
+/// What checking a stored password found.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Not the password, or the stored value could not be read.
+    Wrong,
+    /// The password; `rehash` if it should be stored again in the current
+    /// format and parameters.
+    Right { rehash: bool },
+}
+
+/// Checks `password` against a stored `(pw_format, salt, hash)`.
+fn verify(format: i64, salt: &[u8], stored: &[u8], password: &str) -> Verdict {
+    match format {
+        FORMAT_LEGACY => {
+            if eq_ct(&legacy_hash(salt, password), stored) {
+                Verdict::Right { rehash: true }
+            } else {
+                Verdict::Wrong
+            }
+        }
+        FORMAT_ARGON2ID => {
+            let parsed = std::str::from_utf8(stored)
+                .ok()
+                .and_then(|s| PasswordHash::new(s).ok());
+            let Some(h) = parsed else {
+                tracing::warn!(target: "biller", "a stored password hash could not be read");
+                return Verdict::Wrong;
+            };
+            // Verified with the parameters stored in `h`, not the current ones.
+            match argon2().map(|a| a.verify_password(password.as_bytes(), &h)) {
+                Ok(Ok(())) => Verdict::Right {
+                    rehash: !is_current(&h),
+                },
+                _ => Verdict::Wrong,
+            }
+        }
+        other => {
+            tracing::warn!(target: "biller", "unknown password format {other}");
+            Verdict::Wrong
+        }
+    }
+}
+
+/// True if `table` has a column `column`.
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+}
+
+/// Brings a database up to [`SCHEMA_VERSION`], in one transaction. Safe to
+/// run on every open: it does nothing to a database that is already current.
+fn migrate(db: &Connection) -> Result<()> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            format!(
+                "the database is schema version {version}, newer than this biller \
+                 understands ({SCHEMA_VERSION}); use a newer biller"
+            )
+            .into(),
+        ));
+    }
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    for table in ["users", "squads"] {
+        if !has_column(&tx, table, "pw_format")? {
+            // Every row already there is in the legacy format, so the default
+            // marks them all correctly.
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN pw_format INTEGER NOT NULL DEFAULT {FORMAT_LEGACY}"
+            ))?;
+        }
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()
 }
 
 const USER_COLS: &str = "id, name, created, seconds, banner, squad, chats, banned";
@@ -95,7 +244,11 @@ fn user_row(r: &rusqlite::Row<'_>) -> Result<User> {
 }
 
 impl Store {
-    /// Opens (creating if needed) a database file.
+    /// Opens (creating if needed) a database file, and brings an older one up
+    /// to date: a database from before Argon2id gains a `pw_format` column on
+    /// `users` and `squads`, with every existing row marked as the legacy
+    /// format. That is done once, in one transaction; accounts are not
+    /// touched until they next log in.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -143,6 +296,9 @@ impl Store {
                 created INTEGER NOT NULL
              );",
         )?;
+        // The tables above are the original (version 0) schema; a new
+        // database is brought up to date by the same steps as an old one.
+        migrate(&db)?;
         Ok(Self {
             db,
             entropy: oss_net::opensec::os_entropy(),
@@ -153,6 +309,54 @@ impl Store {
         let mut s = [0u8; 16];
         (self.entropy)(&mut s);
         s
+    }
+
+    /// A new Argon2id hash of `password`, as the bytes of its PHC string.
+    fn new_hash(&self, password: &str) -> Result<Vec<u8>> {
+        let h = argon2()?
+            .hash_password_with_salt(password.as_bytes(), &self.salt())
+            .map_err(hash_error)?;
+        Ok(h.to_string().into_bytes())
+    }
+
+    /// Checks `password` against a row of `table` (`users` or `squads`)
+    /// found by `key_col = key`, and re-hashes it in the current format if
+    /// it matched an older one. A failed re-hash is logged and the check
+    /// still succeeds: the old hash is left as it was.
+    fn check_and_upgrade(
+        &self,
+        table: &str,
+        key_col: &str,
+        key: &dyn rusqlite::ToSql,
+        password: &str,
+    ) -> Result<bool> {
+        let (format, salt, stored): (i64, Vec<u8>, Vec<u8>) = self.db.query_row(
+            &format!("SELECT pw_format, salt, hash FROM {table} WHERE {key_col} = ?1"),
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        match verify(format, &salt, &stored, password) {
+            Verdict::Wrong => Ok(false),
+            Verdict::Right { rehash } => {
+                if rehash {
+                    // Only if the row still holds what was just verified, so
+                    // a password changed in between is never overwritten.
+                    let upgraded = self.new_hash(password).and_then(|new| {
+                        self.db.execute(
+                            &format!(
+                                "UPDATE {table} SET salt = X'', hash = ?2, pw_format = ?3
+                                 WHERE {key_col} = ?1 AND pw_format = ?4 AND hash = ?5"
+                            ),
+                            params![key, new, FORMAT_ARGON2ID, format, stored],
+                        )
+                    });
+                    if let Err(e) = upgraded {
+                        tracing::warn!(target: "biller", "re-hashing a {table} password failed: {e}");
+                    }
+                }
+                Ok(true)
+            }
+        }
     }
 
     /// Looks an account up by name (case-insensitive).
@@ -179,30 +383,26 @@ impl Store {
 
     /// Creates an account.
     pub fn create_user(&self, name: &str, password: &str, now: i64) -> Result<User> {
-        let salt = self.salt();
         self.db.execute(
-            "INSERT INTO users (name, salt, hash, created) VALUES (?1, ?2, ?3, ?4)",
-            params![name, &salt[..], hash(&salt, password), now],
+            "INSERT INTO users (name, salt, hash, pw_format, created)
+             VALUES (?1, X'', ?2, ?3, ?4)",
+            params![name, self.new_hash(password)?, FORMAT_ARGON2ID, now],
         )?;
         self.user(name)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
-    /// True if `password` is the account's password.
+    /// True if `password` is the account's password. A password stored in an
+    /// older format, or with older Argon2id parameters, is re-hashed with the
+    /// current ones when it matches.
     pub fn check_password(&self, id: u32, password: &str) -> Result<bool> {
-        let (salt, stored): (Vec<u8>, Vec<u8>) = self.db.query_row(
-            "SELECT salt, hash FROM users WHERE id = ?1",
-            params![id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(eq_ct(&hash(&salt, password), &stored))
+        self.check_and_upgrade("users", "id", &id, password)
     }
 
     /// Changes a password.
     pub fn set_password(&self, id: u32, password: &str) -> Result<()> {
-        let salt = self.salt();
         self.db.execute(
-            "UPDATE users SET salt = ?2, hash = ?3 WHERE id = ?1",
-            params![id, &salt[..], hash(&salt, password)],
+            "UPDATE users SET salt = X'', hash = ?2, pw_format = ?3 WHERE id = ?1",
+            params![id, self.new_hash(password)?, FORMAT_ARGON2ID],
         )?;
         Ok(())
     }
@@ -318,30 +518,25 @@ impl Store {
 
     /// Creates a squad owned by `owner`, who joins it.
     pub fn create_squad(&self, name: &str, password: &str, owner: u32, now: i64) -> Result<()> {
-        let salt = self.salt();
         self.db.execute(
-            "INSERT INTO squads (name, salt, hash, owner, created) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, &salt[..], hash(&salt, password), owner, now],
+            "INSERT INTO squads (name, salt, hash, pw_format, owner, created)
+             VALUES (?1, X'', ?2, ?3, ?4, ?5)",
+            params![name, self.new_hash(password)?, FORMAT_ARGON2ID, owner, now],
         )?;
         self.set_squad(owner, name)
     }
 
-    /// True if `password` is the squad's password.
+    /// True if `password` is the squad's password. Re-hashes an older format
+    /// when it matches, as [`Store::check_password`] does.
     pub fn check_squad_password(&self, name: &str, password: &str) -> Result<bool> {
-        let (salt, stored): (Vec<u8>, Vec<u8>) = self.db.query_row(
-            "SELECT salt, hash FROM squads WHERE name = ?1",
-            params![name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(eq_ct(&hash(&salt, password), &stored))
+        self.check_and_upgrade("squads", "name", &name, password)
     }
 
     /// Changes a squad's password.
     pub fn set_squad_password(&self, name: &str, password: &str) -> Result<()> {
-        let salt = self.salt();
         self.db.execute(
-            "UPDATE squads SET salt = ?2, hash = ?3 WHERE name = ?1",
-            params![name, &salt[..], hash(&salt, password)],
+            "UPDATE squads SET salt = X'', hash = ?2, pw_format = ?3 WHERE name = ?1",
+            params![name, self.new_hash(password)?, FORMAT_ARGON2ID],
         )?;
         Ok(())
     }
@@ -441,6 +636,290 @@ mod tests {
         s.set_score(u.id, 3, &sc).expect("score");
         assert_eq!(s.score(u.id, 3).expect("q"), Some(sc));
         assert_eq!(s.score(u.id, 4).expect("q"), None);
+    }
+
+    // ---- password storage ---------------------------------------------------
+    //
+    // The legacy fixtures below are constants, not calls to `legacy_hash`, so
+    // a mistake in the kept verifier cannot pass its own tests. They were made
+    // with the code as it stood before Argon2id and checked against an
+    // independent implementation of the same steps.
+
+    /// The tables exactly as databases written before Argon2id hold them.
+    const SCHEMA_V0: &str = "CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            salt BLOB NOT NULL,
+            hash BLOB NOT NULL,
+            created INTEGER NOT NULL,
+            seconds INTEGER NOT NULL DEFAULT 0,
+            banner BLOB,
+            squad TEXT,
+            chats TEXT,
+            banned INTEGER NOT NULL DEFAULT 0,
+            demographics BLOB
+         );
+         CREATE TABLE scores (
+            user_id INTEGER NOT NULL,
+            score_id INTEGER NOT NULL,
+            kills INTEGER NOT NULL,
+            deaths INTEGER NOT NULL,
+            flags INTEGER NOT NULL,
+            points INTEGER NOT NULL,
+            flag_points INTEGER NOT NULL,
+            PRIMARY KEY (user_id, score_id)
+         );
+         CREATE TABLE squads (
+            name TEXT PRIMARY KEY COLLATE NOCASE,
+            salt BLOB NOT NULL,
+            hash BLOB NOT NULL,
+            owner INTEGER NOT NULL,
+            created INTEGER NOT NULL
+         );";
+
+    /// A legacy account row: salt `00 01 … 0f`, password `hunter2-legacy`.
+    const LEGACY_USER_PW: &str = "hunter2-legacy";
+    const LEGACY_USER_SALT: &str = "000102030405060708090a0b0c0d0e0f";
+    const LEGACY_USER_HASH: &str =
+        "5268c0ed96a6e8fbaa6dc93f69665978dfa80d9089ee9c09bb320c4ec5a9568c";
+    /// A legacy squad row: salt `10 11 … 1f`, password `wings`.
+    const LEGACY_SQUAD_PW: &str = "wings";
+    const LEGACY_SQUAD_SALT: &str = "101112131415161718191a1b1c1d1e1f";
+    const LEGACY_SQUAD_HASH: &str =
+        "ea50934b859fd6313366ce69df9d3cf5da74b6b43d8e1142848377a7c4db52f3";
+
+    const CURRENT_PREFIX: &str = "$argon2id$v=19$m=19456,t=2,p=1$";
+
+    /// Inserts the legacy account (named `Oldtimer`) and squad (`Owls`) by
+    /// raw SQL, into either schema.
+    fn insert_legacy_rows(db: &Connection) {
+        db.execute_batch(&format!(
+            "INSERT INTO users (name, salt, hash, created)
+               VALUES ('Oldtimer', X'{LEGACY_USER_SALT}', X'{LEGACY_USER_HASH}', 0);
+             INSERT INTO squads (name, salt, hash, owner, created)
+               VALUES ('Owls', X'{LEGACY_SQUAD_SALT}', X'{LEGACY_SQUAD_HASH}', 1, 0);"
+        ))
+        .expect("legacy rows");
+    }
+
+    /// `(pw_format, salt, hash)` of a row.
+    fn raw(s: &Store, table: &str, key_col: &str, key: &str) -> (i64, Vec<u8>, Vec<u8>) {
+        s.db.query_row(
+            &format!("SELECT pw_format, salt, hash FROM {table} WHERE {key_col} = ?1"),
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("row")
+    }
+
+    fn assert_current(row: &(i64, Vec<u8>, Vec<u8>)) {
+        assert_eq!(row.0, FORMAT_ARGON2ID);
+        assert!(row.1.is_empty(), "salt column should be empty");
+        let phc = std::str::from_utf8(&row.2).expect("utf-8");
+        assert!(phc.starts_with(CURRENT_PREFIX), "{phc}");
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    #[test]
+    fn the_legacy_verifier_matches_the_pinned_values() {
+        assert_eq!(
+            legacy_hash(&unhex(LEGACY_USER_SALT), LEGACY_USER_PW),
+            unhex(LEGACY_USER_HASH)
+        );
+        assert_eq!(
+            legacy_hash(&unhex(LEGACY_SQUAD_SALT), LEGACY_SQUAD_PW),
+            unhex(LEGACY_SQUAD_HASH)
+        );
+    }
+
+    #[test]
+    fn new_accounts_and_squads_get_argon2id() {
+        let s = Store::in_memory().expect("db");
+        let u = s.create_user("Newcomer", "fresh-pw", 0).expect("create");
+        assert_current(&raw(&s, "users", "name", "Newcomer"));
+        assert!(s.check_password(u.id, "fresh-pw").expect("pw"));
+        assert!(!s.check_password(u.id, "fresh-PW").expect("pw"));
+        s.create_squad("Larks", "sq-pw", u.id, 0).expect("squad");
+        assert_current(&raw(&s, "squads", "name", "Larks"));
+        assert!(s.check_squad_password("Larks", "sq-pw").expect("pw"));
+        assert!(!s.check_squad_password("Larks", "sq-p").expect("pw"));
+        // Two accounts with one password get different salts.
+        s.create_user("Second", "fresh-pw", 0).expect("create");
+        assert_ne!(
+            raw(&s, "users", "name", "Newcomer").2,
+            raw(&s, "users", "name", "Second").2
+        );
+        // Changing a password stores Argon2id too.
+        s.set_password(u.id, "changed").expect("set");
+        assert_current(&raw(&s, "users", "name", "Newcomer"));
+        assert!(s.check_password(u.id, "changed").expect("pw"));
+        assert!(!s.check_password(u.id, "fresh-pw").expect("pw"));
+        s.set_squad_password("Larks", "sq-changed").expect("set");
+        assert_current(&raw(&s, "squads", "name", "Larks"));
+        assert!(s.check_squad_password("Larks", "sq-changed").expect("pw"));
+    }
+
+    #[test]
+    fn a_legacy_account_verifies_and_is_upgraded_only_by_the_right_password() {
+        let s = Store::in_memory().expect("db");
+        insert_legacy_rows(&s.db);
+        let id = s.user("oldtimer").expect("q").expect("user").id;
+        let before = raw(&s, "users", "id", &id.to_string());
+        assert_eq!(before.0, FORMAT_LEGACY);
+
+        assert!(!s.check_password(id, "hunter2-LEGACY").expect("pw"));
+        assert!(!s.check_password(id, "").expect("pw"));
+        assert_eq!(raw(&s, "users", "id", &id.to_string()), before);
+
+        assert!(s.check_password(id, LEGACY_USER_PW).expect("pw"));
+        let after = raw(&s, "users", "id", &id.to_string());
+        assert_current(&after);
+        assert!(s.check_password(id, LEGACY_USER_PW).expect("pw"));
+        assert!(!s.check_password(id, "hunter2-LEGACY").expect("pw"));
+        // Verifying an up-to-date hash leaves it alone.
+        assert_eq!(raw(&s, "users", "id", &id.to_string()), after);
+    }
+
+    #[test]
+    fn a_legacy_squad_verifies_and_is_upgraded_only_by_the_right_password() {
+        let s = Store::in_memory().expect("db");
+        insert_legacy_rows(&s.db);
+        let before = raw(&s, "squads", "name", "Owls");
+        assert_eq!(before.0, FORMAT_LEGACY);
+
+        assert!(!s.check_squad_password("Owls", "Wings").expect("pw"));
+        assert_eq!(raw(&s, "squads", "name", "Owls"), before);
+
+        assert!(s.check_squad_password("Owls", LEGACY_SQUAD_PW).expect("pw"));
+        assert_current(&raw(&s, "squads", "name", "Owls"));
+        assert!(s.check_squad_password("Owls", LEGACY_SQUAD_PW).expect("pw"));
+        assert!(!s.check_squad_password("Owls", "Wings").expect("pw"));
+    }
+
+    #[test]
+    fn a_hash_with_older_parameters_is_raised_on_login() {
+        let s = Store::in_memory().expect("db");
+        let u = s.create_user("Raiser", "pw", 0).expect("create");
+        let weak = Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(1024, 1, 1, None).expect("params"),
+        )
+        .hash_password_with_salt(b"pw", &[7u8; 16])
+        .expect("hash")
+        .to_string();
+        assert!(weak.starts_with("$argon2id$v=19$m=1024,t=1,p=1$"));
+        s.db.execute(
+            "UPDATE users SET hash = ?2 WHERE id = ?1",
+            params![u.id, weak.as_bytes()],
+        )
+        .expect("weaken");
+        assert!(!s.check_password(u.id, "PW").expect("pw"));
+        assert_eq!(raw(&s, "users", "name", "Raiser").2, weak.as_bytes());
+        assert!(s.check_password(u.id, "pw").expect("pw"));
+        assert_current(&raw(&s, "users", "name", "Raiser"));
+    }
+
+    #[test]
+    fn an_unreadable_hash_or_unknown_format_never_verifies() {
+        let s = Store::in_memory().expect("db");
+        let u = s.create_user("Broken", "pw", 0).expect("create");
+        s.db.execute(
+            "UPDATE users SET hash = X'00ff' WHERE id = ?1",
+            params![u.id],
+        )
+        .expect("corrupt");
+        assert!(!s.check_password(u.id, "pw").expect("pw"));
+        s.db.execute(
+            "UPDATE users SET pw_format = 99 WHERE id = ?1",
+            params![u.id],
+        )
+        .expect("format");
+        assert!(!s.check_password(u.id, "pw").expect("pw"));
+    }
+
+    /// A database file name in the temporary directory, removed (with its
+    /// WAL files) when dropped.
+    struct TempDb(std::path::PathBuf);
+
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Self(std::env::temp_dir().join(format!(
+                "oss-biller-{tag}-{}-{nanos}.db",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = self.0.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    #[test]
+    fn a_database_file_from_before_argon2id_opens_and_migrates() {
+        let file = TempDb::new("migrate");
+        {
+            let old = Connection::open(&file.0).expect("create old file");
+            old.pragma_update(None, "journal_mode", "WAL").expect("wal");
+            old.execute_batch(SCHEMA_V0).expect("old schema");
+            insert_legacy_rows(&old);
+            let v: i64 = old
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("version");
+            assert_eq!(v, 0);
+        }
+
+        let s = Store::open(&file.0).expect("open old file");
+        let v: i64 =
+            s.db.pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("version");
+        assert_eq!(v, SCHEMA_VERSION);
+        assert!(has_column(&s.db, "users", "pw_format").expect("cols"));
+        assert!(has_column(&s.db, "squads", "pw_format").expect("cols"));
+        let user = s.user("Oldtimer").expect("q").expect("user");
+        assert_eq!(raw(&s, "users", "name", "Oldtimer").0, FORMAT_LEGACY);
+        assert_eq!(raw(&s, "squads", "name", "Owls").0, FORMAT_LEGACY);
+        assert!(s.check_password(user.id, LEGACY_USER_PW).expect("pw"));
+        assert_current(&raw(&s, "users", "name", "Oldtimer"));
+        drop(s);
+
+        // Opening it again changes nothing and everything still verifies.
+        let s = Store::open(&file.0).expect("reopen");
+        assert!(s.check_password(user.id, LEGACY_USER_PW).expect("pw"));
+        assert!(!s.check_password(user.id, "nope").expect("pw"));
+        assert_eq!(raw(&s, "squads", "name", "Owls").0, FORMAT_LEGACY);
+        assert!(s.check_squad_password("Owls", LEGACY_SQUAD_PW).expect("pw"));
+        assert_current(&raw(&s, "squads", "name", "Owls"));
+        let n = s.create_user("Afterwards", "x", 0).expect("create");
+        assert!(s.check_password(n.id, "x").expect("pw"));
+    }
+
+    #[test]
+    fn a_database_from_a_newer_biller_is_refused() {
+        let file = TempDb::new("newer");
+        {
+            let db = Connection::open(&file.0).expect("create");
+            db.execute_batch(SCHEMA_V0).expect("schema");
+            db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .expect("version");
+        }
+        assert!(Store::open(&file.0).is_err());
     }
 
     #[test]

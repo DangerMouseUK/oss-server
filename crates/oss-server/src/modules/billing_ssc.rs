@@ -459,6 +459,36 @@ fn send_s2b(zone: &mut Zone, pkt: &ServerToBiller) {
     send(zone, &pkt.to_bytes(), true);
 }
 
+/// The longest `Billing:Password` the zone can send whole, in bytes: the
+/// connect packet's password field is 32 bytes (`S2B_ServerConnect`, offset
+/// 141) and is sent NUL-terminated, as ASSS does with `astrncpy`.
+pub const PASSWORD_MAX: usize = 31;
+
+/// Why `password` can't be the `Billing:Password`, or `None` if it can.
+///
+/// A longer password would be cut to [`PASSWORD_MAX`] bytes in the connect
+/// packet while the biller compares the password it was given whole: every
+/// login would fail with no clue why. The length is counted in bytes as
+/// written in `global.conf`, which the zone reads one character a byte and
+/// sends unchanged, so a UTF-8 `é` is two. The message never contains the
+/// password.
+pub fn password_problem(password: &str) -> Option<String> {
+    if password.contains('\0') {
+        return Some("Billing:Password contains a NUL character".into());
+    }
+    let len = to_latin1(password).len();
+    if len > PASSWORD_MAX {
+        return Some(format!(
+            "Billing:Password is {len} bytes, but the user database server's \
+             protocol carries at most {PASSWORD_MAX} (a 32-byte field including \
+             its terminator), so only the first {PASSWORD_MAX} would be sent and \
+             the server would refuse every login. Use a password of \
+             {PASSWORD_MAX} bytes or fewer, here and on the server"
+        ));
+    }
+    None
+}
+
 /// `s` as a NUL-terminated field of `N` bytes (ASSS `astrncpy`).
 fn fixed<const N: usize>(s: &[u8]) -> FixedStr<N> {
     FixedStr::new(&s[..s.len().min(N.saturating_sub(1))])
@@ -1297,6 +1327,12 @@ fn logged_in(zone: &mut Zone) {
 fn got_connection(zone: &mut Zone) {
     let g = zone.cfg.global().clone();
     let port = u16::try_from(g.get_int("Listen", "Port", 5000)).unwrap_or(0);
+    // Checked at load; this catches a global.conf changed since. The connect
+    // is still sent, so what happens next is what happens to any refused
+    // login.
+    if let Some(problem) = password_problem(g.get("Billing", "Password").unwrap_or("")) {
+        tracing::error!(target: "billing_ssc", "{problem}");
+    }
     let pkt = ServerToBiller::ServerConnect {
         server_id: g.get_int("Billing", "ServerID", 0) as u32,
         group_id: g.get_int("Billing", "GroupID", 1) as u32,
@@ -1420,6 +1456,17 @@ pub struct BillingSscModule;
 
 impl Module for BillingSscModule {
     fn load(&self, zone: &mut Zone, me: Owner) -> Result<(), ModuleError> {
+        if let Some(reason) = password_problem(
+            zone.cfg
+                .global()
+                .get("Billing", "Password")
+                .unwrap_or_default(),
+        ) {
+            return Err(ModuleError::Failed {
+                module: "billing_ssc".into(),
+                reason,
+            });
+        }
         let retry = zone.cfg.global().get_int("Billing", "RetryInterval", 180);
         zone.res.insert(BillingState {
             retry_ticks: u64::try_from(retry).unwrap_or(180) * 100,

@@ -66,7 +66,7 @@ in the next, on `debian:bookworm-slim`. It runs as an unprivileged user,
 uid/gid **10001**.
 
 `oss-server` takes its protocol and format crates from the sibling
-[oss-core](https://github.com/DangerMouseUK/oss-core) checkout, which is a
+[oss-core](https://github.com/osubspace/oss-core) checkout, which is a
 Cargo *path* dependency. The build context here is `oss-server` alone, so the
 builder stage clones oss-core itself:
 
@@ -153,8 +153,8 @@ For a small Linux server where you want the zone running under systemd,
 restarting on its own, as a user that is not root.
 
 ```sh
-git clone https://github.com/DangerMouseUK/oss-core
-git clone https://github.com/DangerMouseUK/oss-server
+git clone https://github.com/osubspace/oss-core
+git clone https://github.com/osubspace/oss-server
 cd oss-server
 cargo build --release
 sudo ./install.sh
@@ -267,7 +267,7 @@ know.
 ## Published images
 
 **There is no published image yet.** When there is, it will be on GitHub
-Container Registry at `ghcr.io/dangermouseuk/oss-server`, pushed by the
+Container Registry at `ghcr.io/osubspace/oss-server`, pushed by the
 `publish` job of
 [`.github/workflows/packaging.yml`](../.github/workflows/packaging.yml).
 
@@ -302,8 +302,8 @@ you can check that it came from this repository's workflow and not from
 somebody's laptop:
 
 ```sh
-gh attestation verify oci://ghcr.io/dangermouseuk/oss-server:1.2.3 \
-    --owner DangerMouseUK
+gh attestation verify oci://ghcr.io/osubspace/oss-server:1.2.3 \
+    --owner osubspace
 ```
 
 ## The user database server (`oss-biller`)
@@ -398,7 +398,7 @@ The thing being checked for is always a **playable zone**, never a running
 process. A container that has not exited and a service that is `active` both
 prove very little on their own, so every check below ends at a client: the
 zone answers its ping port with a population, and the headless bot from
-[oss-client](https://github.com/DangerMouseUK/oss-client) logs in, enters an
+[oss-client](https://github.com/osubspace/oss-client) logs in, enters an
 arena and downloads the map.
 
 **Checked by CI** on every push and pull request, in

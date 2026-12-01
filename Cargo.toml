@@ -9,7 +9,7 @@ version = "0.1.0-dev10"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/DangerMouseUK/oss-server"
+repository = "https://github.com/osubspace/oss-server"
 
 [workspace.dependencies]
 # Shared crates from the sibling oss-core checkout (see README "Building").

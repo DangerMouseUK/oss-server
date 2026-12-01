@@ -10,7 +10,7 @@ case, not the exceptional one.
 **Use GitHub's private reporting, not a public issue.**
 
 > **Security → Report a vulnerability**, or go straight to
-> <https://github.com/DangerMouseUK/oss-server/security/advisories/new>
+> <https://github.com/osubspace/oss-server/security/advisories/new>
 
 That opens a private thread with the maintainer. Nothing in it is visible to
 anyone else unless and until an advisory is published.
@@ -87,6 +87,6 @@ belong in an ordinary issue.
 
 Much of what this server parses is implemented in the shared crates. If the bug
 is in packet decoding, the transport layer or a map file, it may belong in
-[oss-core](https://github.com/DangerMouseUK/oss-core) — report it wherever you
+[oss-core](https://github.com/osubspace/oss-core) — report it wherever you
 found it and we will move it if needed. **Do not let uncertainty about which
 repository it belongs in stop you reporting it.**

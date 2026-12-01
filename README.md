@@ -21,25 +21,25 @@ doing, and it has a metrics endpoint.
 
 | Repository | What it is | Licence |
 |---|---|---|
-| [oss-core](https://github.com/DangerMouseUK/oss-core) | The shared half: packets, transport, map and settings formats, physics, and a conformance suite anyone can run | MIT |
+| [oss-core](https://github.com/osubspace/oss-core) | The shared half: packets, transport, map and settings formats, physics, and a conformance suite anyone can run | MIT |
 | **oss-server** — you are here | The zone server | GPL-2.0-or-later |
-| [oss-client](https://github.com/DangerMouseUK/oss-client) | The game client, plus a headless bot | GPL-2.0-or-later |
+| [oss-client](https://github.com/osubspace/oss-client) | The game client, plus a headless bot | GPL-2.0-or-later |
 
 ## Run it
 
-`oss-server` uses the shared crates in [oss-core](https://github.com/DangerMouseUK/oss-core)
+`oss-server` uses the shared crates in [oss-core](https://github.com/osubspace/oss-core)
 as a **sibling checkout**, so clone both:
 
 ```sh
-git clone https://github.com/DangerMouseUK/oss-core
-git clone https://github.com/DangerMouseUK/oss-server
+git clone https://github.com/osubspace/oss-core
+git clone https://github.com/osubspace/oss-server
 cd oss-server
 cargo run --release
 ```
 
 With no arguments it runs its bundled default zone — the ASSS 1.4.4 sample zone, compiled
 into the binary, so there are no files to put anywhere — on UDP port 5000, with the ping port
-on 5001. You are now a zone. Connect with [oss-client](https://github.com/DangerMouseUK/oss-client)
+on 5001. You are now a zone. Connect with [oss-client](https://github.com/osubspace/oss-client)
 or with a VIE bot core. The original SubSpace 1.34 client from 1998 plays on it too, on an
 ordinary account holding no capabilities (measured 2026-11-14) — see
 [docs/interoperability.md](docs/interoperability.md) for what has actually joined and what
@@ -206,7 +206,7 @@ cannot *join* a zone that requires Continuum encryption, and a Continuum client 
 *here* if the cipher module is supplied separately. What this repository provides is the
 hook — register an `oss_net::Mechanism`, with its `oss_net::Acceptor` and `oss_net::Cipher`, from your own module and nothing
 else needs to change. VIE encryption (the one that is public, and in ASSS) and
-[OpenSec](https://github.com/DangerMouseUK/oss-core/blob/main/docs/protocol/opensec.md) both
+[OpenSec](https://github.com/osubspace/oss-core/blob/main/docs/protocol/opensec.md) both
 work out of the box.
 
 **Packaging, partly.** There is a [`Dockerfile`](Dockerfile) and an [`install.sh`](install.sh)
@@ -251,7 +251,7 @@ Copyright (c) 2026 The Open SubSpace contributors.
 
 GPL-2.0-or-later (see [`LICENSE`](LICENSE)), so that this server and the game it serves stay
 open, and so does anything built from them. The split across the three repositories is
-deliberate: [oss-core](https://github.com/DangerMouseUK/oss-core) is MIT so that anyone's
+deliberate: [oss-core](https://github.com/osubspace/oss-core) is MIT so that anyone's
 bot, tool or alternative client can build on it whatever licence they use, while the server
 and client are GPL.
 

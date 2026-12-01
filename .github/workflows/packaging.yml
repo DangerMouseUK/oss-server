@@ -51,11 +51,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-client
+          repository: osubspace/oss-client
           path: oss-client
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
 
       - uses: dtolnay/rust-toolchain@stable
@@ -87,7 +87,7 @@ jobs:
       # image is pinned to the same oss-core commit the rest of CI tested.
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
       - id: core
         run: echo "sha=$(git -C oss-core rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -238,7 +238,7 @@ jobs:
           path: oss-server
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
 
       - uses: actions/download-artifact@v4
@@ -624,7 +624,7 @@ jobs:
           if [ -z "$ref" ]; then
             tag=${GITHUB_REF#refs/tags/}
             if git ls-remote --exit-code --tags \
-                 https://github.com/DangerMouseUK/oss-core.git "refs/tags/$tag" >/dev/null 2>&1; then
+                 https://github.com/osubspace/oss-core.git "refs/tags/$tag" >/dev/null 2>&1; then
               ref=$tag
               echo "oss-core has $tag; building against it"
             else
@@ -637,7 +637,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           ref: ${{ steps.resolve.outputs.ref }}
           path: oss-core
 

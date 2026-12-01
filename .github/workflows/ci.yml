@@ -62,7 +62,7 @@ jobs:
           path: oss-server
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
 
       - uses: dtolnay/rust-toolchain@stable
@@ -92,7 +92,7 @@ jobs:
           path: oss-server
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
 
       - uses: dtolnay/rust-toolchain@stable
@@ -122,7 +122,7 @@ jobs:
           path: oss-server
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
 
       - uses: dtolnay/rust-toolchain@stable
@@ -139,7 +139,7 @@ jobs:
           path: oss-server
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:

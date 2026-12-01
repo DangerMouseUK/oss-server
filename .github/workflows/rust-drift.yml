@@ -93,7 +93,7 @@ jobs:
         continue-on-error: true
       - uses: actions/checkout@v4
         with:
-          repository: DangerMouseUK/oss-core
+          repository: osubspace/oss-core
           path: oss-core
         continue-on-error: true
 

@@ -37,7 +37,7 @@ FROM rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS build
 # oss-core checkout (a Cargo path dependency, see Cargo.toml). The build
 # context here is oss-server alone, so the builder fetches oss-core itself.
 # Pin OSS_CORE_REF to a tag or commit for a reproducible image.
-ARG OSS_CORE_URL=https://github.com/DangerMouseUK/oss-core.git
+ARG OSS_CORE_URL=https://github.com/osubspace/oss-core.git
 ARG OSS_CORE_REF=main
 
 RUN apt-get update \
@@ -69,7 +69,7 @@ FROM debian:${DEBIAN_RELEASE}-slim AS runtime
 
 LABEL org.opencontainers.image.title="oss-server" \
       org.opencontainers.image.description="Open SubSpace zone server" \
-      org.opencontainers.image.source="https://github.com/DangerMouseUK/oss-server" \
+      org.opencontainers.image.source="https://github.com/osubspace/oss-server" \
       org.opencontainers.image.licenses="GPL-2.0-or-later"
 
 # A fixed uid so a bind-mounted zone directory can be chowned to a known

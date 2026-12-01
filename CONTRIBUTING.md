@@ -55,10 +55,10 @@ provenance this way for recorded test data, so there is a convention to follow
 rather than a new ceremony to invent, and the GPL expects attribution in any
 case.
 
-**A note on the other repository:** [oss-core](https://github.com/DangerMouseUK/oss-core)
+**A note on the other repository:** [oss-core](https://github.com/osubspace/oss-core)
 is **MIT**, and GPL code must not go into it at all. That rule is real and it is
 the opposite of this one. Do not carry this page's answer across — read
-[oss-core's `CONTRIBUTING.md`](https://github.com/DangerMouseUK/oss-core/blob/main/CONTRIBUTING.md).
+[oss-core's `CONTRIBUTING.md`](https://github.com/osubspace/oss-core/blob/main/CONTRIBUTING.md).
 
 ## The invariants
 
@@ -106,7 +106,7 @@ on exactly that after the other three passed locally.
 ## Changes that span repositories
 
 Protocol, transport and format code lives in
-[oss-core](https://github.com/DangerMouseUK/oss-core) and is shared with the
+[oss-core](https://github.com/osubspace/oss-core) and is shared with the
 client. **Do not fork it into this repository**; request the change there. If
 your server-side fix really needs a different packet decoder, that is an
 `oss-core` change, and it lands there first because this repository builds

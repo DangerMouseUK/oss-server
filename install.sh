@@ -313,7 +313,7 @@ $UNIT_MARKER
 
 [Unit]
 Description=Open SubSpace zone server
-Documentation=https://github.com/DangerMouseUK/oss-server
+Documentation=https://github.com/osubspace/oss-server
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60

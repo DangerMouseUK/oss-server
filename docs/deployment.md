@@ -419,8 +419,10 @@ was closed, and have not yet had a run of their own:
   it, and its key lands in `data/` on the host as uid 10001. **(`new`)** It
   also keeps its generated password in `conf/passwd.conf` instead of inventing
   a new one, which is what makes an installed zone usable at all.
-- **(`new`)** A client that brings **no password is refused**, by both the
-  image and the installed service. This is a packaging check rather than a
+- **(`new`)** A client with the **wrong password is refused**, by both the
+  image and the installed service (the client never sends an empty password,
+  so the check uses one the zone cannot have generated). This is a packaging
+  check rather than a
   restatement of the zone's own tests: the question here is whether the
   artefacts we hand people are closed, and if that default is ever reopened by
   accident this job goes red rather than quietly passing.

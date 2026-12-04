@@ -47,10 +47,10 @@ each run did not cover. (Continuum clients need a cipher module this repository 
 ship — see [below](#what-works-and-what-does-not).)
 
 To see it answer without installing a client, run some headless bots at it from an
-`oss-client` checkout:
+`oss-client` checkout, with the password the zone printed when it started (`password=...`):
 
 ```sh
-cargo run --release -p oss-bot -- --server 127.0.0.1:5000 --ship 1 --count 3 --fly --chat "hello"
+cargo run --release -p oss-bot -- --server 127.0.0.1:5000 --password <zone password> --ship 1 --count 3 --fly --chat "hello"
 ```
 
 ```
